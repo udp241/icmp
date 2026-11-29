@@ -44,7 +44,6 @@ static void print_title_border(const char* title) {
     printf(C_RESET "\n");
 }
 
-
 static volatile LONG g_running   = 1;
 static int           g_sent      = 0;
 static int           g_received  = 0;
@@ -225,7 +224,6 @@ int main(int argc, char* argv[]) {
     }
     for (int i = 0; i < opt_size; i++) send_buf[i] = (char)('a' + (i % 23));
 
-
     DWORD reply_sz = sizeof(ICMP_ECHO_REPLY) + opt_size + 8 + 128;
     BYTE* reply_buf = (BYTE*)malloc(reply_sz);
     if (!reply_buf) {
@@ -267,7 +265,6 @@ int main(int argc, char* argv[]) {
                 const char* rc = er->RoundTripTime < 50  ? C_GREEN
                               : er->RoundTripTime < 150 ? C_YELLOW
                                                         : C_RED;
-
                 if (er->RoundTripTime == 0) {
                     printf("  Reply from " C_BOLD "%s" C_RESET
                            ": bytes=" C_BOLD "%lu" C_RESET
@@ -293,7 +290,6 @@ int main(int argc, char* argv[]) {
         }
 
         fflush(stdout);
-
 
         if ((opt_forever || i + 1 < opt_count) && g_running) {
             for (int s = 0; s < 10 && g_running; s++) Sleep(100);
