@@ -220,9 +220,8 @@ static void icmp_close(void) {
 static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeout, ping_reply* r) {
     static struct { struct icmphdr hdr; char data[65500]; } pkt;
     static unsigned char buf[65536];
-    static unsigned short seq;
     unsigned short id = (unsigned short)(long long)(now_ms() * 1000);
-    struct sockaddr_in addr;
+    struct sockaddr_in addr, from;
     double start;
     int left;
 
@@ -238,7 +237,7 @@ static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeo
     memset(&pkt.hdr, 0, sizeof(pkt.hdr));
     pkt.hdr.type = ICMP_ECHO;
     pkt.hdr.un.echo.id = htons(id);
-    pkt.hdr.un.echo.sequence = htons(++seq);
+    pkt.hdr.un.echo.sequence = htons(id);
     memcpy(pkt.data, data, size);
     pkt.hdr.checksum = checksum(&pkt, sizeof(pkt.hdr) + size);
 
@@ -257,8 +256,8 @@ static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeo
 
         if (poll(&pfd, 1, left) <= 0) continue;
 
-        msg.msg_name       = &addr;
-        msg.msg_namelen    = sizeof(addr);
+        msg.msg_name       = &from;
+        msg.msg_namelen    = sizeof(from);
         msg.msg_iov        = &iov;
         msg.msg_iovlen     = 1;
         msg.msg_control    = &ctl;
@@ -269,10 +268,16 @@ static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeo
         off = g_raw ? (buf[0] & 15) * 4 : 0;
         if (n < off + (int)sizeof(h)) continue;
         memcpy(&h, buf + off, sizeof(h));
-        if (h.type != ICMP_ECHOREPLY || (g_raw && h.un.echo.id != htons(id))) continue;
+        if (h.type != ICMP_ECHOREPLY) continue;
+        if (g_raw && (h.un.echo.id != htons(id) || from.sin_addr.s_addr != to.s_addr)) continue;
+        if (h.un.echo.sequence != htons(id)) {
+
+            sendto(g_sock, &pkt, sizeof(pkt.hdr) + size, 0, (struct sockaddr*)&addr, sizeof(addr));
+            continue;
+        }
 
         r->ms    = (unsigned)(now_ms() - start);
-        r->from  = addr.sin_addr;
+        r->from  = from.sin_addr;
         r->bytes = n - off - sizeof(h);
         r->ttl   = 0;
         for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
