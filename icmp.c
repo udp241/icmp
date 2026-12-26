@@ -127,6 +127,47 @@ static int resolve_host(const char* host, struct in_addr* out, char* ip_str, siz
     return 1;
 }
 
+static void normalize_host(const char* in, char* out, size_t outsz) {
+    const char* p = in;
+    const char* sep;
+    char* at;
+    char* colon;
+    size_t n = 0;
+
+    while (*p == ' ' || *p == '\t') p++;
+    sep = strstr(p, "://");
+    if (sep) p = sep + 3;
+
+    if (*p == '[') {
+        p++;
+        while (*p && *p != ']' && n + 1 < outsz) out[n++] = *p++;
+    } else {
+        while (*p && *p != '/' && *p != '?' && *p != '#' && n + 1 < outsz) out[n++] = *p++;
+    }
+    out[n] = 0;
+
+    at = strrchr(out, '@');
+    if (at) memmove(out, at + 1, strlen(at + 1) + 1);
+
+    colon = strchr(out, ':');
+    if (colon && !strchr(colon + 1, ':')) *colon = 0;
+
+    n = strlen(out);
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) out[--n] = 0;
+    while (n > 1 && out[n - 1] == '.') out[--n] = 0;
+}
+
+static int parse_num(const char* s, long lo, long hi, int* out) {
+    char* end;
+    long v;
+
+    if (!*s) return 0;
+    v = strtol(s, &end, 10);
+    if (*end || v < lo || v > hi) return 0;
+    *out = (int)v;
+    return 1;
+}
+
 static void print_usage(const char* prog) {
     printf(C_BOLD "Usage:" C_RESET " %s [options] <host>\n\n", prog);
     printf(C_BOLD "Options:" C_RESET "\n");
@@ -156,10 +197,31 @@ int main(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-t") == 0)          opt_forever = 1;
-        else if (strcmp(argv[i], "-n") == 0 && i+1 < argc) opt_count   = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-l") == 0 && i+1 < argc) opt_size    = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-w") == 0 && i+1 < argc) opt_timeout = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-i") == 0 && i+1 < argc) opt_ttl     = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "-l") == 0 ||
+                 strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "-i") == 0) {
+            const char* opt = argv[i];
+            if (i + 1 >= argc) {
+                fprintf(stderr, C_RED "[!] missing value for %s" C_RESET "\n", opt);
+                return 1;
+            }
+            i++;
+            if (opt[1] == 'n' && !parse_num(argv[i], 1, 1000000, &opt_count)) {
+                fprintf(stderr, C_RED "[!] -n must be 1..1000000" C_RESET "\n");
+                return 1;
+            }
+            if (opt[1] == 'l' && !parse_num(argv[i], 0, 65500, &opt_size)) {
+                fprintf(stderr, C_RED "[!] -l must be 0..65500" C_RESET "\n");
+                return 1;
+            }
+            if (opt[1] == 'w' && !parse_num(argv[i], 1, 60000, &opt_timeout)) {
+                fprintf(stderr, C_RED "[!] -w must be 1..60000" C_RESET "\n");
+                return 1;
+            }
+            if (opt[1] == 'i' && !parse_num(argv[i], 1, 255, &opt_ttl)) {
+                fprintf(stderr, C_RED "[!] -i must be 1..255" C_RESET "\n");
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -176,14 +238,6 @@ int main(int argc, char* argv[]) {
         print_usage(argv[0]);
         return 1;
     }
-    if (opt_size < 0 || opt_size > 65500) {
-        fprintf(stderr, C_RED "[!] -l must be 0..65500" C_RESET "\n");
-        return 1;
-    }
-    if (opt_count <= 0) opt_count = 4;
-    if (opt_timeout <= 0) opt_timeout = 1000;
-    if (opt_ttl <= 0 || opt_ttl > 255) opt_ttl = 128;
-
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         fprintf(stderr, C_RED "[!] WSAStartup failed" C_RESET "\n");
@@ -191,6 +245,14 @@ int main(int argc, char* argv[]) {
     }
 
     struct in_addr target;
+    char host_buf[256];
+    normalize_host(host, host_buf, sizeof(host_buf));
+    if (!*host_buf) {
+        fprintf(stderr, C_RED "[!] no host found in '%s'" C_RESET "\n", host);
+        WSACleanup();
+        return 1;
+    }
+    host = host_buf;
     strncpy(g_target_host, host, sizeof(g_target_host) - 1);
     if (!resolve_host(host, &target, g_target_ip, sizeof(g_target_ip))) {
         fprintf(stderr, C_RED "[!] could not resolve '%s'" C_RESET "\n", host);
@@ -302,5 +364,5 @@ int main(int argc, char* argv[]) {
     free(reply_buf);
     IcmpCloseHandle(hIcmp);
     WSACleanup();
-    return 0;
+    return g_received > 0 ? 0 : 1;
 }
