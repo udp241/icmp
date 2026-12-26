@@ -199,7 +199,7 @@ static unsigned short checksum(const void* data, int len) {
 static int icmp_open(void) {
     int on = 1;
 
-
+    /* works without root when net.ipv4.ping_group_range allows it */
     g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
     if (g_sock < 0) {
         g_raw  = 1;
@@ -225,7 +225,7 @@ static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeo
     double start;
     int left;
 
-
+    /* a new socket gets a new id, so late replies to the last ping don't count */
     icmp_close();
     if (!icmp_open()) return 0;
     struct pollfd pfd = { g_sock, POLLIN, 0 };
@@ -264,14 +264,14 @@ static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeo
         msg.msg_controllen = sizeof(ctl);
         n = (int)recvmsg(g_sock, &msg, MSG_DONTWAIT);
 
-
+        /* raw sockets get the ip header and everyone else's icmp too */
         off = g_raw ? (buf[0] & 15) * 4 : 0;
         if (n < off + (int)sizeof(h)) continue;
         memcpy(&h, buf + off, sizeof(h));
         if (h.type != ICMP_ECHOREPLY) continue;
         if (g_raw && (h.un.echo.id != htons(id) || from.sin_addr.s_addr != to.s_addr)) continue;
         if (h.un.echo.sequence != htons(id)) {
-
+            /* VirtualBox's NAT answers every waiting ping with the first reply it gets, so ask again */
             sendto(g_sock, &pkt, sizeof(pkt.hdr) + size, 0, (struct sockaddr*)&addr, sizeof(addr));
             continue;
         }
@@ -367,7 +367,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     print_title_border("Rhino's ICMP Ping Tool");
-    printf(C_GRAY "  icmp v1.0 - Copyright (c) 2026 @rhino241" C_RESET "\n\n");
+    printf(C_GRAY "  icmp v1.1 - Copyright (c) 2026 @rhino241" C_RESET "\n\n");
 
     int  opt_count    = 4;
     int  opt_forever  = 0;
