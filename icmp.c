@@ -1,15 +1,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
-#include <signal.h>
 
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/ip_icmp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define Sleep(ms) usleep((ms) * 1000)
+#define WSACleanup()
+#endif
 
 #define C_RESET   "\x1b[0m"
 #define C_BOLD    "\x1b[1m"
@@ -21,6 +36,7 @@
 #define C_CYAN    "\x1b[38;5;87m"
 #define C_GRAY    "\x1b[38;5;245m"
 
+#ifdef _WIN32
 static void enable_vt_mode(void) {
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -28,6 +44,7 @@ static void enable_vt_mode(void) {
     if (!GetConsoleMode(h, &mode)) return;
     SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 }
+#endif
 
 static void print_title_border(const char* title) {
     int border_length = 70;
@@ -44,15 +61,15 @@ static void print_title_border(const char* title) {
     printf(C_RESET "\n");
 }
 
-static volatile LONG g_running   = 1;
-static int           g_sent      = 0;
-static int           g_received  = 0;
-static DWORD         g_rtt_min   = 0xFFFFFFFF;
-static DWORD         g_rtt_max   = 0;
-static ULONGLONG     g_rtt_total = 0;
-static char          g_target_host[256] = {0};
-static char          g_target_ip[64]    = {0};
-static int           g_stats_printed = 0;
+static volatile int       g_running   = 1;
+static int                g_sent      = 0;
+static int                g_received  = 0;
+static unsigned           g_rtt_min   = 0xFFFFFFFF;
+static unsigned           g_rtt_max   = 0;
+static unsigned long long g_rtt_total = 0;
+static char               g_target_host[256] = {0};
+static char               g_target_ip[64]    = {0};
+static int                g_stats_printed = 0;
 
 static void print_stats(void) {
     if (g_stats_printed) return;
@@ -71,18 +88,28 @@ static void print_stats(void) {
            g_sent, g_received, lost, loss_color, loss_pct);
 
     if (g_received > 0) {
-        DWORD avg = (DWORD)(g_rtt_total / (ULONGLONG)g_received);
+        unsigned avg = (unsigned)(g_rtt_total / g_received);
         printf(C_BOLD C_CYAN "Approximate round trip times in milli-seconds:" C_RESET "\n");
-        printf("    Minimum = " C_GREEN "%lums" C_RESET
-               ", Maximum = " C_YELLOW "%lums" C_RESET
-               ", Average = " C_BLUE "%lums" C_RESET "\n",
+        printf("    Minimum = " C_GREEN "%ums" C_RESET
+               ", Maximum = " C_YELLOW "%ums" C_RESET
+               ", Average = " C_BLUE "%ums" C_RESET "\n",
                g_rtt_min, g_rtt_max, avg);
     }
 }
 
+typedef struct {
+    struct in_addr from;
+    unsigned       bytes;
+    unsigned       ms;
+    unsigned       ttl;
+} ping_reply;
+
+#ifdef _WIN32
+static HANDLE g_icmp;
+
 static BOOL WINAPI ctrl_handler(DWORD sig) {
     (void)sig;
-    InterlockedExchange(&g_running, 0);
+    g_running = 0;
     return TRUE;
 }
 
@@ -111,6 +138,151 @@ static const char* ip_status_str(ULONG st) {
         default:                         return "unknown error";
     }
 }
+
+static int icmp_open(void) {
+    g_icmp = IcmpCreateFile();
+    if (g_icmp != INVALID_HANDLE_VALUE) return 1;
+    fprintf(stderr, C_RED "[!] IcmpCreateFile failed: %lu" C_RESET "\n", GetLastError());
+    return 0;
+}
+
+static void icmp_close(void) {
+    IcmpCloseHandle(g_icmp);
+}
+
+static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeout, ping_reply* r) {
+    DWORD reply_sz = sizeof(ICMP_ECHO_REPLY) + size + 8 + 128;
+    PICMP_ECHO_REPLY er = (PICMP_ECHO_REPLY)malloc(reply_sz);
+    IP_OPTION_INFORMATION opts;
+    int ok;
+
+    if (!er) return 0;
+    memset(&opts, 0, sizeof(opts));
+    opts.Ttl = (UCHAR)ttl;
+
+    ok = IcmpSendEcho(g_icmp, to.s_addr, data, (WORD)size, &opts, er, reply_sz, (DWORD)timeout)
+         && er->Status == IP_SUCCESS;
+    if (ok) {
+        r->from.s_addr = er->Address;
+        r->bytes = er->DataSize;
+        r->ms    = er->RoundTripTime;
+        r->ttl   = er->Options.Ttl;
+    }
+    free(er);
+    return ok;
+}
+#else
+static int g_sock;
+static int g_raw;
+
+static void ctrl_handler(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static unsigned short checksum(const void* data, int len) {
+    const unsigned short* p = data;
+    unsigned sum = 0;
+
+    for (; len > 1; len -= 2) sum += *p++;
+    if (len) sum += *(const unsigned char*)p;
+    sum = (sum >> 16) + (sum & 0xFFFF);
+    return (unsigned short)~(sum + (sum >> 16));
+}
+
+static int icmp_open(void) {
+    int on = 1;
+
+
+    g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    if (g_sock < 0) {
+        g_raw  = 1;
+        g_sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    }
+    if (g_sock < 0) {
+        fprintf(stderr, C_RED "[!] could not open icmp socket: %s (try sudo)" C_RESET "\n", strerror(errno));
+        return 0;
+    }
+    setsockopt(g_sock, IPPROTO_IP, IP_RECVTTL, &on, sizeof(on));
+    return 1;
+}
+
+static void icmp_close(void) {
+    close(g_sock);
+}
+
+static int icmp_ping(struct in_addr to, char* data, int size, int ttl, int timeout, ping_reply* r) {
+    static struct { struct icmphdr hdr; char data[65500]; } pkt;
+    static unsigned char buf[65536];
+    static unsigned short seq;
+    unsigned short id = (unsigned short)(long long)(now_ms() * 1000);
+    struct sockaddr_in addr;
+    double start;
+    int left;
+
+
+    icmp_close();
+    if (!icmp_open()) return 0;
+    struct pollfd pfd = { g_sock, POLLIN, 0 };
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr   = to;
+
+    memset(&pkt.hdr, 0, sizeof(pkt.hdr));
+    pkt.hdr.type = ICMP_ECHO;
+    pkt.hdr.un.echo.id = htons(id);
+    pkt.hdr.un.echo.sequence = htons(++seq);
+    memcpy(pkt.data, data, size);
+    pkt.hdr.checksum = checksum(&pkt, sizeof(pkt.hdr) + size);
+
+    setsockopt(g_sock, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+    start = now_ms();
+    if (sendto(g_sock, &pkt, sizeof(pkt.hdr) + size, 0, (struct sockaddr*)&addr, sizeof(addr)) < 0)
+        return 0;
+
+    while ((left = timeout - (int)(now_ms() - start)) > 0) {
+        union { struct cmsghdr hdr; char buf[CMSG_SPACE(sizeof(int))]; } ctl;
+        struct iovec iov = { buf, sizeof(buf) };
+        struct msghdr msg = {0};
+        struct cmsghdr* c;
+        struct icmphdr h;
+        int n, off;
+
+        if (poll(&pfd, 1, left) <= 0) continue;
+
+        msg.msg_name       = &addr;
+        msg.msg_namelen    = sizeof(addr);
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = &ctl;
+        msg.msg_controllen = sizeof(ctl);
+        n = (int)recvmsg(g_sock, &msg, MSG_DONTWAIT);
+
+
+        off = g_raw ? (buf[0] & 15) * 4 : 0;
+        if (n < off + (int)sizeof(h)) continue;
+        memcpy(&h, buf + off, sizeof(h));
+        if (h.type != ICMP_ECHOREPLY || (g_raw && h.un.echo.id != htons(id))) continue;
+
+        r->ms    = (unsigned)(now_ms() - start);
+        r->from  = addr.sin_addr;
+        r->bytes = n - off - sizeof(h);
+        r->ttl   = 0;
+        for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL)
+                memcpy(&r->ttl, CMSG_DATA(c), sizeof(r->ttl));
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 static int resolve_host(const char* host, struct in_addr* out, char* ip_str, size_t ip_str_sz) {
     struct addrinfo hints, *res = NULL;
@@ -181,9 +353,13 @@ static void print_usage(const char* prog) {
 }
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
     SetConsoleTitleA("Rhino is a God");
     SetConsoleOutputCP(CP_UTF8);
     enable_vt_mode();
+#else
+    if (isatty(STDOUT_FILENO)) printf("\x1b]0;Rhino is a God\x07");
+#endif
 
     print_title_border("Rhino's ICMP Ping Tool");
     printf(C_GRAY "  icmp v1.0 - Copyright (c) 2026 @rhino241" C_RESET "\n\n");
@@ -238,11 +414,13 @@ int main(int argc, char* argv[]) {
         print_usage(argv[0]);
         return 1;
     }
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         fprintf(stderr, C_RED "[!] WSAStartup failed" C_RESET "\n");
         return 1;
     }
+#endif
 
     struct in_addr target;
     char host_buf[256];
@@ -260,7 +438,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+#ifdef _WIN32
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
+#else
+    signal(SIGINT, ctrl_handler);
+#endif
 
     if (strcmp(host, g_target_ip) == 0) {
         printf(C_BOLD "Pinging %s" C_RESET, g_target_ip);
@@ -270,9 +452,7 @@ int main(int argc, char* argv[]) {
     }
     printf(" with " C_BOLD "%d" C_RESET " bytes of data:\n\n", opt_size);
 
-    HANDLE hIcmp = IcmpCreateFile();
-    if (hIcmp == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, C_RED "[!] IcmpCreateFile failed: %lu" C_RESET "\n", GetLastError());
+    if (!icmp_open()) {
         WSACleanup();
         return 1;
     }
@@ -280,75 +460,45 @@ int main(int argc, char* argv[]) {
     char* send_buf = (char*)malloc(opt_size ? opt_size : 1);
     if (!send_buf) {
         fprintf(stderr, C_RED "[!] out of memory" C_RESET "\n");
-        IcmpCloseHandle(hIcmp);
+        icmp_close();
         WSACleanup();
         return 1;
     }
     for (int i = 0; i < opt_size; i++) send_buf[i] = (char)('a' + (i % 23));
 
-    DWORD reply_sz = sizeof(ICMP_ECHO_REPLY) + opt_size + 8 + 128;
-    BYTE* reply_buf = (BYTE*)malloc(reply_sz);
-    if (!reply_buf) {
-        fprintf(stderr, C_RED "[!] out of memory" C_RESET "\n");
-        free(send_buf);
-        IcmpCloseHandle(hIcmp);
-        WSACleanup();
-        return 1;
-    }
-
-    IP_OPTION_INFORMATION opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.Ttl = (UCHAR)opt_ttl;
-
     for (int i = 0; (opt_forever || i < opt_count) && g_running; i++) {
-        DWORD n = IcmpSendEcho(
-            hIcmp,
-            target.S_un.S_addr,
-            send_buf,
-            (WORD)opt_size,
-            &opts,
-            reply_buf,
-            reply_sz,
-            (DWORD)opt_timeout
-        );
+        ping_reply r;
+        int ok = icmp_ping(target, send_buf, opt_size, opt_ttl, opt_timeout, &r);
 
         g_sent++;
 
-        if (n == 0) {
+        if (!ok) {
             printf(C_RED C_BOLD "That Bitch Got Hit!!" C_RESET "\n");
         } else {
-            PICMP_ECHO_REPLY er = (PICMP_ECHO_REPLY)reply_buf;
-            struct in_addr from;
-            from.S_un.S_addr = er->Address;
             char from_str[INET_ADDRSTRLEN] = {0};
-            inet_ntop(AF_INET, &from, from_str, sizeof(from_str));
+            inet_ntop(AF_INET, &r.from, from_str, sizeof(from_str));
 
-            if (er->Status == IP_SUCCESS) {
-                const char* rc = er->RoundTripTime < 50  ? C_GREEN
-                              : er->RoundTripTime < 150 ? C_YELLOW
-                                                        : C_RED;
-                if (er->RoundTripTime == 0) {
-                    printf("  Reply from " C_BOLD "%s" C_RESET
-                           ": bytes=" C_BOLD "%lu" C_RESET
-                           " time=" C_GREEN "<1ms" C_RESET
-                           " TTL=" C_BLUE "%u" C_RESET "\n",
-                           from_str, er->DataSize, er->Options.Ttl);
-                } else {
-                    printf("  Reply from " C_BOLD "%s" C_RESET
-                           ": bytes=" C_BOLD "%lu" C_RESET
-                           " time=%s%lums" C_RESET
-                           " TTL=" C_BLUE "%u" C_RESET "\n",
-                           from_str, er->DataSize, rc,
-                           er->RoundTripTime, er->Options.Ttl);
-                }
-
-                g_received++;
-                g_rtt_total += er->RoundTripTime;
-                if (er->RoundTripTime < g_rtt_min) g_rtt_min = er->RoundTripTime;
-                if (er->RoundTripTime > g_rtt_max) g_rtt_max = er->RoundTripTime;
+            const char* rc = r.ms < 50  ? C_GREEN
+                          : r.ms < 150 ? C_YELLOW
+                                       : C_RED;
+            if (r.ms == 0) {
+                printf("  Reply from " C_BOLD "%s" C_RESET
+                       ": bytes=" C_BOLD "%u" C_RESET
+                       " time=" C_GREEN "<1ms" C_RESET
+                       " TTL=" C_BLUE "%u" C_RESET "\n",
+                       from_str, r.bytes, r.ttl);
             } else {
-                printf(C_RED C_BOLD "That Bitch Got Hit!!" C_RESET "\n");
+                printf("  Reply from " C_BOLD "%s" C_RESET
+                       ": bytes=" C_BOLD "%u" C_RESET
+                       " time=%s%ums" C_RESET
+                       " TTL=" C_BLUE "%u" C_RESET "\n",
+                       from_str, r.bytes, rc, r.ms, r.ttl);
             }
+
+            g_received++;
+            g_rtt_total += r.ms;
+            if (r.ms < g_rtt_min) g_rtt_min = r.ms;
+            if (r.ms > g_rtt_max) g_rtt_max = r.ms;
         }
 
         fflush(stdout);
@@ -361,8 +511,7 @@ int main(int argc, char* argv[]) {
     print_stats();
 
     free(send_buf);
-    free(reply_buf);
-    IcmpCloseHandle(hIcmp);
+    icmp_close();
     WSACleanup();
     return g_received > 0 ? 0 : 1;
 }

@@ -1,6 +1,6 @@
 # icmp
 
-Ping tool for the Windows console. Works like the built-in `ping` but with colored output and a few extra options. It uses the Windows ICMP API (`IcmpSendEcho`), so it doesn't need admin.
+Ping tool for the Windows and Linux console. Works like the built-in `ping` but with colored output and a few extra options. It uses the Windows ICMP API (`IcmpSendEcho`), so it doesn't need admin. On Linux it uses a ping socket, which most distros allow without root.
 
 ## Usage
 
@@ -27,6 +27,13 @@ Round trip times show green under 50 ms, yellow under 150 ms, red above that. St
 
 ## Build
 
+`make` on Linux, `mingw32-make` on Windows. Or by hand:
+
+Linux:
+```
+gcc icmp.c -o icmp -O2 -s
+```
+
 MinGW:
 ```
 gcc icmp.c -o icmp.exe -O2 -s -static -liphlpapi -lws2_32
@@ -36,3 +43,5 @@ Visual Studio (x64 Native Tools Command Prompt):
 ```
 cl /O2 icmp.c /Fe:icmp.exe
 ```
+
+Some Linux distros don't let normal users ping. If you get `Operation not permitted`, run it with `sudo` or allow it once with `sudo setcap cap_net_raw+ep icmp`.
