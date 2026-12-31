@@ -357,7 +357,23 @@ static void print_usage(const char* prog) {
     printf(C_DIM "Example: %s -n 10 google.com\n" C_RESET, prog);
 }
 
+#ifdef _WIN32
+static void set_console_icon(void)
+{
+    HWND con = GetConsoleWindow();
+    HICON icon = LoadIcon(GetModuleHandle(NULL), MAKEINTRESOURCE(1));
+
+    if (con && icon) {
+        SendMessage(con, WM_SETICON, ICON_BIG, (LPARAM)icon);
+        SendMessage(con, WM_SETICON, ICON_SMALL, (LPARAM)icon);
+    }
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    set_console_icon();
+#endif
 #ifdef _WIN32
     SetConsoleTitleA("Rhino is a God");
     SetConsoleOutputCP(CP_UTF8);
