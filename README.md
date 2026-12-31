@@ -45,3 +45,6 @@ cl /O2 icmp.c /Fe:icmp.exe
 ```
 
 Some Linux distros don't let normal users ping. If you get `Operation not permitted`, run it with `sudo` or allow it once with `sudo setcap cap_net_raw+ep icmp`.
+
+Discord: https://discord.gg/icmp
+Telegram: https://t.me/ncahq
